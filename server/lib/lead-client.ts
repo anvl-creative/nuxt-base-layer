@@ -1,7 +1,17 @@
+export interface LeadFile {
+  data: Uint8Array | Blob
+  filename: string
+  type?: string
+}
+
 export interface LeadInput {
   form: string
   data: Record<string, unknown>
   emailStatus?: 'sent' | 'failed'
+  /** File field key → one file or several. Keys must not also be in `data`. */
+  files?: Record<string, LeadFile | LeadFile[] | null | undefined>
+  /** File field key → max bytes per file; fields left out get DEFAULT_FILE_CAP. */
+  caps?: Record<string, number>
 }
 
 export interface LeadMeta {
@@ -17,20 +27,87 @@ export interface LeadClientOptions {
   wait?: (ms: number) => Promise<void>
 }
 
+export const DEFAULT_FILE_CAP = 2.5 * 1024 * 1024
+export const TOTAL_FILE_CAP = 15 * 1024 * 1024
+
 const RETRY_DELAYS = [3_000, 10_000, 30_000]
 const MAX_RETRY_AFTER = 60_000
 const ATTEMPT_TIMEOUT = 10_000
 
 type Attempt = { ok: true } | { ok: false, retry: boolean, status?: number, error?: string, retryAfter?: number }
+type Request = { body: BodyInit, headers: Record<string, string> }
+type FileInput = Pick<LeadInput, 'files' | 'caps'>
 
 const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
 
-async function attempt(url: string, token: string, body: string): Promise<Attempt> {
+const fileSize = (file: LeadFile) => file.data instanceof Blob ? file.data.size : file.data.byteLength
+
+/** The input's files grouped by field, without empty entries (an unfilled file input). */
+function leadFiles(input: FileInput): [string, LeadFile[]][] {
+  return Object.entries(input.files ?? {})
+    .map(([key, value]): [string, LeadFile[]] => [key, [value ?? []].flat().filter(f => f.filename || fileSize(f) > 0)])
+    .filter(([, files]) => files.length > 0)
+}
+
+const capFor = (input: FileInput, key: string) => input.caps?.[key] ?? DEFAULT_FILE_CAP
+
+/** Why the input's files break their caps or the 15 MiB total, or null when they fit. Routes call it to reject the visitor before sending email. */
+export function checkLeadFiles(input: FileInput): { field?: string, message: string } | null {
+  let total = 0
+  for (const [key, files] of leadFiles(input)) {
+    const cap = capFor(input, key)
+    for (const file of files) {
+      const size = fileSize(file)
+      if (size > cap) return { field: key, message: `${file.filename} is over the ${cap}-byte limit for ${key}` }
+      total += size
+    }
+  }
+  return total > TOTAL_FILE_CAP ? { message: `Files together are over the ${TOTAL_FILE_CAP}-byte total` } : null
+}
+
+function buildRequest(id: string, input: LeadInput, meta: LeadMeta, token: string): Request {
+  const auth = { Authorization: `Bearer ${token}` }
+  const files = leadFiles(input)
+
+  if (!files.length) {
+    return {
+      headers: { ...auth, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        submission_id: id,
+        form: input.form,
+        data: input.data,
+        source_url: meta.sourceUrl || null,
+        ip: meta.ip || null,
+        user_agent: meta.userAgent || null,
+        email_status: input.emailStatus ?? null,
+      }),
+    }
+  }
+
+  // The contract requires every text part before the first file part
+  const body = new FormData()
+  body.append('submission_id', id)
+  body.append('form', input.form)
+  body.append('data', JSON.stringify(input.data))
+  body.append('caps', JSON.stringify(Object.fromEntries(files.map(([key]) => [key, capFor(input, key)]))))
+  const optional = { source_url: meta.sourceUrl, ip: meta.ip, user_agent: meta.userAgent, email_status: input.emailStatus }
+  for (const [name, value] of Object.entries(optional)) {
+    if (value) body.append(name, value)
+  }
+  for (const [key, list] of files) {
+    for (const file of list) {
+      const blob = file.data instanceof Blob ? file.data : new Blob([new Uint8Array(file.data)], { type: file.type })
+      body.append(key, blob, file.filename)
+    }
+  }
+  return { headers: auth, body }
+}
+
+async function attempt(url: string, request: Request): Promise<Attempt> {
   try {
     const res = await fetch(`${url}/entries`, {
       method: 'POST',
-      headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
-      body,
+      ...request,
       signal: AbortSignal.timeout(ATTEMPT_TIMEOUT),
     })
     if (res.ok) return { ok: true }
@@ -47,32 +124,27 @@ async function attempt(url: string, token: string, body: string): Promise<Attemp
 /** Sends one lead with retries. Resolves when stored or given up; never throws. */
 export async function sendLead(options: LeadClientOptions, input: LeadInput, meta: LeadMeta): Promise<void> {
   const { url, token, log = console, wait = sleep } = options
+  const id = crypto.randomUUID()
 
-  const body = JSON.stringify({
-    submission_id: crypto.randomUUID(),
+  const logFailure = (result: { status?: number, error?: string }) => log.error(`[leads] Failed to send "${input.form}" lead to the dashboard`, {
     form: input.form,
-    data: input.data,
-    source_url: meta.sourceUrl || null,
-    ip: meta.ip || null,
-    user_agent: meta.userAgent || null,
-    email_status: input.emailStatus ?? null,
+    ...result,
+    ...(input.emailStatus === 'failed' && { data: input.data }),
   })
 
-  let result = await attempt(url, token, body)
+  const breach = checkLeadFiles(input)
+  if (breach) return logFailure({ error: breach.message })
+
+  const request = buildRequest(id, input, meta, token)
+  let result = await attempt(url, request)
 
   for (const delay of RETRY_DELAYS) {
     if (result.ok || !result.retry) break
     const retryAfter = Math.min(result.retryAfter ?? 0, MAX_RETRY_AFTER)
     await wait(Math.max(delay, retryAfter))
-    result = await attempt(url, token, body)
+    result = await attempt(url, request)
   }
 
   if (result.ok) return
-
-  log.error(`[leads] Failed to send "${input.form}" lead to the dashboard`, {
-    form: input.form,
-    status: result.status,
-    error: result.error,
-    ...(input.emailStatus === 'failed' && { data: input.data }),
-  })
+  logFailure({ status: result.status, error: result.error })
 }
