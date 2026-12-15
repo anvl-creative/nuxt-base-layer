@@ -1,6 +1,6 @@
 {
   "name": "nuxt-base-layer",
-  "version": "1.9.2",
+  "version": "1.10.0",
   "type": "module",
   "main": "./nuxt.config.ts",
   "private": true,
@@ -11,7 +11,8 @@
     "build": "nuxt build",
     "dev": "nuxt dev",
     "generate": "nuxt generate",
-    "preview": "nuxt preview"
+    "preview": "nuxt preview",
+    "test": "node --test 'test/**/*.test.ts'"
   },
   "dependencies": {
     "@nuxt/fonts": "1.2.0",
